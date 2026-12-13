@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `commit.draft()` now limits how long it waits on paths from other checkouts and respects the JavaScript or Python eval timeout.
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

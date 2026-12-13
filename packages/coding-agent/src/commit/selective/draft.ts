@@ -17,8 +17,15 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { BINARY_SNIFF_BYTES, isEnoent, isProbablyBinaryHeader } from "@oh-my-pi/pi-utils";
+import {
+	BINARY_SNIFF_BYTES,
+	isEnoent,
+	isProbablyBinaryHeader,
+	relativePathWithinNormalizedRoot,
+	untilAborted,
+} from "@oh-my-pi/pi-utils";
 import { parseDirtyPathsWithStatus } from "../../autoresearch/git";
+import { mapWithConcurrencyLimit, Semaphore } from "../../task/parallel";
 import {
 	type Attribution,
 	attribute,
@@ -48,6 +55,10 @@ const MAX_TEXT_BYTES = 4 * 1024 * 1024;
 const SYMLINK_MODE = "120000";
 /** Concurrent file reads while building a draft. */
 const READ_CONCURRENCY = 16;
+const ALIAS_LOOKUP_BUDGET_MS = 250;
+const ALIAS_CONCURRENCY = 2;
+const aliasSlots = new Semaphore(ALIAS_CONCURRENCY);
+const pendingAliases = new Map<string, { dir: string; probe: Promise<string> }>();
 /** First-parent commits walked back from HEAD to find where it was when recording began. */
 const RECENT_COMMIT_LIMIT = 256;
 /** Author dates have whole seconds; a commit in the same second as a record counts as after it. */
@@ -275,11 +286,108 @@ export async function assertNotColocatedJj(gitRoot: string): Promise<void> {
 	}
 }
 
+async function probeAlias(tree: string, dir: string, signal: AbortSignal): Promise<string> {
+	while (true) {
+		signal.throwIfAborted();
+		const pending = pendingAliases.get(tree);
+		if (pending) {
+			if (pending.dir === dir) return pending.probe;
+			await pending.probe.catch(() => undefined);
+			continue;
+		}
+		await aliasSlots.acquire(signal);
+		try {
+			signal.throwIfAborted();
+			if (pendingAliases.has(tree)) continue;
+			const probe = fs.realpath(dir).finally(() => pendingAliases.delete(tree));
+			pendingAliases.set(tree, { dir, probe });
+			return await probe;
+		} finally {
+			aliasSlots.release();
+		}
+	}
+}
+
+async function resolveAliasDirs(
+	root: string,
+	dirs: Set<string>,
+	resolved: Map<string, string>,
+	signal?: AbortSignal,
+): Promise<void> {
+	if (dirs.size === 0) return;
+	const trees = Map.groupBy(dirs, dir => {
+		const parts = path.relative(root, dir).split(path.sep);
+		const first = parts.findIndex(part => part !== "..");
+		return first < 0 ? dir : path.resolve(root, ...parts.slice(0, first + 1));
+	});
+	const timeout = AbortSignal.timeout(ALIAS_LOOKUP_BUDGET_MS);
+	const budget = signal ? AbortSignal.any([signal, timeout]) : timeout;
+	await mapWithConcurrencyLimit(
+		[...trees],
+		ALIAS_CONCURRENCY,
+		async ([tree, candidates], _, workerSignal) => {
+			for (const dir of candidates.reverse()) {
+				const real = await untilAborted(workerSignal, () => probeAlias(tree, dir, workerSignal)).catch(
+					() => undefined,
+				);
+				if (workerSignal.aborted) break;
+				if (real === undefined) continue;
+				const rel = relativePathWithinNormalizedRoot(root, real);
+				if (rel !== null) resolved.set(dir, rel);
+			}
+		},
+		budget,
+	);
+	signal?.throwIfAborted();
+}
+
+async function dirtyRecords(
+	root: string,
+	dirty: readonly { path: string }[],
+	records: readonly ChangeRecord[],
+	signal?: AbortSignal,
+): Promise<Map<string, ChangeRecord[]>> {
+	const byPath = new Map<string, ChangeRecord[]>();
+	if (!dirty.length || !records.length) return byPath;
+	const names = new Set<string>();
+	const paths = new Set<string>();
+	for (const entry of dirty) {
+		names.add(path.basename(entry.path));
+		paths.add(entry.path);
+	}
+	const realRoot = await fs.realpath(root).catch(() => root);
+	signal?.throwIfAborted();
+	const aliases = new Set<string>();
+	const dirs = new Map<string, string>();
+	for (const record of records) {
+		if (!names.has(path.basename(record.path))) continue;
+		const dir = path.dirname(record.path);
+		if (dirs.has(dir) || aliases.has(dir)) continue;
+		const rel =
+			relativePathWithinNormalizedRoot(root, dir) ??
+			(root === realRoot ? null : relativePathWithinNormalizedRoot(realRoot, dir));
+		if (rel === null) aliases.add(dir);
+		else dirs.set(dir, rel);
+	}
+	await resolveAliasDirs(realRoot, aliases, dirs, signal);
+	for (const record of records) {
+		const dir = dirs.get(path.dirname(record.path));
+		if (dir === undefined) continue;
+		const rel = path.join(dir, path.basename(record.path)).split(path.sep).join("/");
+		if (!paths.has(rel)) continue;
+		const list = byPath.get(rel);
+		if (list) list.push(record);
+		else byPath.set(rel, [record]);
+	}
+	return byPath;
+}
+
 /**
  * Build a draft of the repository's current changes for the agents in scope.
  * @throws when `cwd` is not inside a git checkout, is a Jujutsu workspace, or the scope names an unknown agent.
  */
 export async function createDraft(source: DraftSource): Promise<Draft> {
+	source.signal?.throwIfAborted();
 	if (vcs.isPureJj(source.cwd)) throw new Error("Selective commits need git; this is a Jujutsu workspace.");
 	const repo = vcs.git(source.cwd);
 	if (!repo) throw new Error(`Not inside a git repository: ${source.cwd}`);
@@ -289,40 +397,18 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 	const head = headSha ?? null;
 
 	const records = source.journal ? await source.journal.read() : [];
+	source.signal?.throwIfAborted();
 	const parents = new Map<string, string | undefined>();
 	for (const record of records) {
 		if (!parents.has(record.agent) || record.parent !== undefined) parents.set(record.agent, record.parent);
 	}
 	const scope = resolveScope(source.agents, source.caller, parents);
-	const realRoot = await fs.realpath(root).catch(() => root);
-	// Journaled paths keep the spelling the agent used, which may run through a symlinked
-	// directory (`~/.agent` → `~/.dotfiles/agent`). Resolve the directory, not the file: the
-	// file may be a symlink itself or already deleted.
-	const realDirs = new Map<string, string>();
-	const byPath = new Map<string, ChangeRecord[]>();
-	for (const record of records) {
-		let rel = path.relative(root, record.path);
-		if (rel.startsWith("..") || path.isAbsolute(rel)) {
-			const dir = path.dirname(record.path);
-			let realDir = realDirs.get(dir);
-			if (realDir === undefined) {
-				realDir = await fs.realpath(dir).catch(() => dir);
-				realDirs.set(dir, realDir);
-			}
-			rel = path.relative(realRoot, path.join(realDir, path.basename(record.path)));
-		}
-		if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
-		rel = rel.split(path.sep).join("/");
-		const list = byPath.get(rel);
-		if (list) list.push(record);
-		else byPath.set(rel, [record]);
-	}
-
 	const [statusText, staged] = await Promise.all([
 		repo.statusPorcelain({ untracked: "all", nulTerminated: true }, source.signal),
 		repo.changedFiles({ cached: true }, source.signal),
 	]);
 	const dirty = parseDirtyPathsWithStatus(statusText);
+	const byPath = await dirtyRecords(root, dirty, records, source.signal);
 	const tracked = dirty.filter(entry => !entry.untracked).map(entry => entry.path);
 	const headModes = new Map(
 		head && tracked.length > 0

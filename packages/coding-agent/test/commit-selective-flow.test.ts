@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { heapStats } from "bun:jsc";
+import type { PathLike } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -13,6 +14,7 @@ import { createDraft, type Draft, type DraftSource } from "@oh-my-pi/pi-coding-a
 import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { createCommitPrelude } from "@oh-my-pi/pi-coding-agent/commit/selective/prelude-definition";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -776,6 +778,78 @@ describe("selective commit flow", () => {
 			expect(draft.diff()).toContain("-line 10\n+main session\n");
 		},
 	);
+
+	it("drafts a different checkout despite stalled namesakes, keeping parents and alias edits in scope", async () => {
+		const repo = await emptyRepo();
+		const old = await tempDir("omp-old-");
+		const alias = trackTempPath(`${repo.root}-alias`);
+		await fs.symlink(repo.root, alias);
+		const record = (file: string, agent: string, parent: string) => {
+			repo.journal.recordChange({ agent, parent, tool: "write", path: file, before: null, after: "one\n" });
+		};
+		record(path.join(old, "elsewhere", "unrelated.txt"), "Parent", "Main");
+		for (let i = 0; i < 32; i++) record(path.join(old, String(i), "notes.md"), "Other", "Main");
+		await Bun.write(repo.at("notes.md"), "one\ntwo\n");
+		record(path.join(alias, "notes.md"), "Child", "Parent");
+		repo.journal.recordChange({
+			agent: "Main",
+			tool: "write",
+			path: repo.at("notes.md"),
+			before: "one\n",
+			after: "one\ntwo\n",
+		});
+		await repo.write("Child", "Parent", "..valid", "also mine\n");
+		const stalled = Promise.withResolvers<string>();
+		const realpath = fs.realpath.bind(fs);
+		const probes: string[] = [];
+		vi.spyOn(fs, "realpath").mockImplementation((async (file: PathLike) => {
+			if (!String(file).startsWith(old + path.sep)) return realpath(file);
+			probes.push(String(file));
+			return stalled.promise;
+		}) as typeof fs.realpath);
+		try {
+			const session = preludeSession(repo, { cwd: old });
+			const prelude = createCommitPrelude(session);
+			session.getEvalPreludes = () => [prelude];
+			const draft = async (agents?: string) => {
+				const result = await callSessionTool(
+					"__prelude__",
+					{ name: "commit", parameters: { action: "draft", repo: repo.root, ...(agents && { agents }) } },
+					{ session, cellTimeoutMs: 1500 },
+				);
+				return type({ text: "string" }).assert(result).text;
+			};
+			const text = await draft();
+			expect(text).toContain("✓ notes.md  +2  [Child, Main]");
+			expect(text).toContain("✓ ..valid  +1  [Child]");
+			record(path.join(old, "later", "later.md"), "Other", "Main");
+			await Bun.write(repo.at("later.md"), "one\n");
+			record(path.join(alias, "later.md"), "Child", "Parent");
+			const scoped = await draft("Parent");
+			expect(scoped).toContain("✓ later.md  +1  [Child]");
+			expect(scoped).toContain("✓ ..valid  +1  [Child]");
+			expect(scoped).not.toContain("✓ notes.md");
+			expect(probes).not.toContain(path.join(old, "elsewhere"));
+			expect(probes).toHaveLength(1);
+		} finally {
+			stalled.resolve(old);
+		}
+	});
+
+	it("waits for the commit and remaining draft even with a tiny eval budget", async () => {
+		const repo = await emptyRepo();
+		await repo.edit({ "notes.md": "mine\n" });
+		const session = preludeSession(repo);
+		const prelude = createCommitPrelude(session);
+		session.getEvalPreludes = () => [prelude];
+		const call = (parameters: object, cellTimeoutMs: number) =>
+			callSessionTool("__prelude__", { name: "commit", parameters }, { session, cellTimeoutMs });
+		const { details } = type({ details: { id: "string" } }).assert(await call({ action: "draft" }, 0));
+		const result = await call({ action: "commit", draft: details.id, subject: "test: add notes" }, 1);
+		const outcome = type({ details: { sha: "string", remaining: { id: "string" } } }).assert(result);
+		expect(outcome.details.sha).toBe(await repo.head());
+		expect(await repo.git("show", "HEAD:notes.md")).toBe("mine\n");
+	});
 
 	it("attributes edits journaled through a symlinked directory", async () => {
 		const repo = await emptyRepo();

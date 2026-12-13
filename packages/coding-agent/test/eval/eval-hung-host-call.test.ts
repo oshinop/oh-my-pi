@@ -1,4 +1,6 @@
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it, vi } from "bun:test";
+import { ChangeJournal, type ChangeRecord } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
+import { createCommitPrelude } from "@oh-my-pi/pi-coding-agent/commit/selective/prelude-definition";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
@@ -6,6 +8,7 @@ import type { EvalPreludeCallInfo, EvalPreludeDefinition } from "@oh-my-pi/pi-co
 import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import { cleanupTempDirs, initRepo, tempDir } from "../helpers/tcodingagen38";
 
 const STALL_ERROR =
 	'tab.waitForDownload() on tab "main" got no answer within its 200ms budget plus 100ms for cleanup, so omp stopped waiting and cancelled it';
@@ -66,6 +69,48 @@ const runJs = (session: ToolSession, sessionId: string, code: string, signal?: A
 afterAll(async () => {
 	await Promise.all([disposeAllVmContexts(), disposeAllKernelSessions()]);
 });
+
+for (const language of ["js", "py"] as const) {
+	it(`${language}: commit.draft times out inside the cell on a stuck journal read and the cell can draft again`, async () => {
+		const cwd = await tempDir("omp-commit-cell-");
+		const repo = await tempDir("omp-commit-target-");
+		const session: ToolSession = {
+			cwd,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+			getArtifactsDir: () => cwd,
+			settings: Settings.isolated(),
+		};
+		const prelude = createCommitPrelude(session);
+		session.getEvalPreludes = () => [prelude];
+		const stalled = Promise.withResolvers<ChangeRecord[]>();
+		const read = vi.spyOn(ChangeJournal.at(cwd), "read").mockReturnValueOnce(stalled.promise);
+		try {
+			await initRepo(repo);
+			await Bun.write(`${repo}/next.txt`, "untracked\n");
+			const options = { cwd, sessionId: crypto.randomUUID(), idleTimeoutMs: 500 };
+			const target = JSON.stringify(repo);
+			const result =
+				language === "js"
+					? await executeJs(
+							`try { await commit.draft({repo: ${target}}); } catch (e) { print("caught:", e.message); }\nawait commit.draft({repo: ${target}});`,
+							{ ...options, session },
+						)
+					: await executePython(
+							`try:\n    await commit.draft(repo=${target})\nexcept Exception as e:\n    print("caught:", e)\nawait commit.draft(repo=${target})`,
+							{ ...options, toolSession: session, kernelMode: "per-call" },
+						);
+			expect(result.output).toContain("commit.draft() got no answer within its 500ms budget");
+			expect(result.output).toContain("next.txt");
+			expect(result.exitCode).toBe(0);
+		} finally {
+			stalled.resolve([]);
+			read.mockRestore();
+			await cleanupTempDirs();
+		}
+	});
+}
 
 describe("a JS cell whose browser call never settles", () => {
 	it("fails the call inside the cell with a named error before the cell deadline and keeps the cell's globals", async () => {

@@ -131,6 +131,7 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 		if (params.action === "draft") {
 			const cwd = params.repo === undefined ? session.cwd : resolveToCwd(params.repo, session.cwd);
 			const draft = await draftFor(context(signal, cwd), params.agents);
+			signal?.throwIfAborted();
 			remember(draft, params.agents);
 			return { text: draft.summary(), details: describe(draft) };
 		}
@@ -213,6 +214,20 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 				if (error instanceof ToolError) throw error;
 				throw new ToolError(error instanceof Error ? error.message : String(error));
 			}
+		},
+		describeCall(parameters, cellTimeoutMs) {
+			const parsed = paramsSchema(parameters);
+			if (parsed instanceof type.errors) return { call: "commit()" };
+			const call = `commit.${parsed.action}()`;
+			if (
+				parsed.action === "draft" &&
+				cellTimeoutMs !== undefined &&
+				cellTimeoutMs > 0 &&
+				Number.isFinite(cellTimeoutMs)
+			) {
+				return { call, budgetMs: cellTimeoutMs };
+			}
+			return { call };
 		},
 		status: describeCall,
 	};

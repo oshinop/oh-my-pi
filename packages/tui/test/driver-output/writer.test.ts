@@ -140,6 +140,30 @@ describe("images", () => {
 });
 
 describe("cursor", () => {
+	it.each([false, true])("keeps animated rows in place across outside writes (sync: %s)", sync => {
+		const vt = new Vt({ rows: 10, shell: ["$ omp"], sync });
+		const cursor = { row: 3, col: 2 };
+		const frame = (i: number) => ({ viewport: [`tool ${i}`, "output", `waiting ${i}`, `footer ${i}`], cursor });
+		vt.present(frame(0));
+		for (let i = 1; i <= 10; i++) {
+			vt.term.write("server not responding\r\n");
+			vt.present(frame(i));
+			expect(vt.screen().slice(0, 5)).toEqual(["$ omp", ...frame(i).viewport]);
+			expect(vt.term.cursor).toMatchObject({ x: 2, y: 4 });
+		}
+		expect(vt.scrollback()).toEqual([]);
+	});
+
+	it("moves a cursor without repainting text after an outside cursor move", () => {
+		const vt = new Vt({ shell: ["$ omp"] });
+		const viewport = ["running", "input", "status"];
+		vt.present({ viewport, cursor: { row: 1, col: 2 } });
+		vt.term.write("\r\n");
+		const mark = vt.writes.length;
+		vt.present({ viewport, cursor: { row: 1, col: 3 } });
+		expect(vt.term.cursor).toMatchObject({ x: 3, y: 2 });
+		expect(vt.since(mark)).not.toContain("input");
+	});
 	it("places a visible cursor at the frame position and hides it for null", () => {
 		const vt = new Vt({ rows: 6, shell: ["$ omp"] });
 		vt.present({ viewport: ["text", "> abc", "status"], cursor: { row: 1, col: 5 } });

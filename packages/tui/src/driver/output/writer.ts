@@ -165,12 +165,20 @@ class Pen {
 	row: number;
 	limit: number;
 
-	constructor(row: number, limit: number) {
+	constructor(
+		row: number,
+		limit: number,
+		readonly top?: number,
+	) {
 		this.row = row;
 		this.limit = Math.max(limit, row + 1);
 	}
 
 	goto(row: number): void {
+		if (this.out === "" && this.top !== undefined) {
+			this.row = Math.min(row, this.limit - 1);
+			this.out = position(this.top + this.row, 0);
+		}
 		if (row < this.row) {
 			this.out += up(this.row - row);
 		} else if (row > this.row) {
@@ -817,10 +825,16 @@ export class FrameWriter {
 			? { row: Math.min(Math.max(0, cursor!.row), n - 1), col: cursor!.col }
 			: { row: Math.max(0, n - 1), col: 0 };
 		const col = Math.min(Math.max(0, target.col), width - 1);
-		const before = pen.out.length;
-		pen.goto(target.row);
-		let park = pen.out.slice(before);
-		if (written || park !== "" || this.#cursorCol !== col) park += column(col);
+		let park = "";
+		if (!body && this.#topKnown()) {
+			if (written || pen.row !== target.row || this.#cursorCol !== col)
+				park = position(this.#topLo + target.row, col);
+		} else {
+			const before = pen.out.length;
+			pen.goto(target.row);
+			park = pen.out.slice(before);
+			if (written || park !== "" || this.#cursorCol !== col) park += column(col);
+		}
 		this.#cursorRow = target.row;
 		this.#cursorCol = col;
 		this.#extent = Math.max(1, pen.limit);
@@ -832,7 +846,7 @@ export class FrameWriter {
 
 	/** Write the changed rows of `stream` from the viewport top down (history first). */
 	#rewritten(stream: readonly string[], widths: readonly (number | undefined)[], osc66: boolean): Pen {
-		const pen = new Pen(this.#cursorRow, this.#existing());
+		const pen = new Pen(this.#cursorRow, this.#existing(), this.#topKnown() ? this.#topLo : undefined);
 		const shown = this.#shown;
 		for (let k = 0; k < stream.length; k++) {
 			if (k < shown.length && k < pen.limit && shown[k] === stream[k]) continue;
@@ -857,7 +871,7 @@ export class FrameWriter {
 		const top = this.#topLo;
 		const existing = height - top;
 		const current = Array.from({ length: existing }, (_, row) => this.#shown[row] ?? "");
-		const pen = new Pen(this.#cursorRow, existing);
+		const pen = new Pen(this.#cursorRow, existing, top);
 		const scroll = Math.max(0, top + h + n - height);
 		const pushed = Math.max(0, scroll - top);
 		// Rows past the screen bottom are reached with line feeds there, which scroll.

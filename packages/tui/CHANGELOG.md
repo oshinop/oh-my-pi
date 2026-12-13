@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Terminal messages that move the cursor between redraws no longer leave repeated copies of animated tool rows and the footer when the viewport position is known.
+
 ## [19.6.0] - 2026-12-12
 
 ### Changed
